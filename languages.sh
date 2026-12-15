@@ -5,6 +5,8 @@
 
 function compile_languages {
   #       'Language name' 'Directory that should exist' 'Command line'
+  compile 'Alpaka' 'alpaka' 'cmake -S alpaka -B alpaka/build/cpu -DCMAKE_BUILD_TYPE=Release -Dalpaka_DEP_OMP=OFF -Dalpaka_DEP_TBB=OFF && cmake --build alpaka/build/cpu -j'
+  compile 'Alpaka CUDA' 'alpaka' 'cmake -S alpaka -B alpaka/build/cuda -DCMAKE_BUILD_TYPE=Release -Dalpaka_DEP_CUDA=ON -Dalpaka_DEP_OMP=OFF -Dalpaka_DEP_TBB=OFF -Dalpaka_HOST_Cpu=OFF -Dalpaka_HOST_NumaCpu=OFF -DCMAKE_CUDA_ARCHITECTURES=${ALPAKA_CUDA_ARCH:-native} && cmake --build alpaka/build/cuda -j'
   compile 'C' 'c' 'gcc -O3 -I../lib/c -c ../lib/c/benchmark.c -o c/benchmark.o && gcc -O3 -I../lib/c c/benchmark.o c/*.c -o c/run -lm'
   compile 'Clojure' 'clojure' '(cd clojure && mkdir -p classes && clojure -M -e "(compile (quote run))")'
   compile 'Clojure Native' 'clojure-native-image' '(cd clojure-native-image ; clojure -M:native-image-run --pgo-instrument -march=native) ; ./clojure-native-image/run -XX:ProfilesDumpFile=clojure-native-image/run.iprof 10000 2000 $(./check-output.sh -i) && (cd clojure-native-image ; clojure -M:native-image-run --pgo=run.iprof -march=native)'
@@ -26,6 +28,8 @@ function compile_languages {
 
 function run_languages {
   #   'Language name' 'File that should exist' 'Command line'
+  run 'Alpaka' './alpaka/build/cpu/run' './alpaka/build/cpu/run'
+  run 'Alpaka CUDA' './alpaka/build/cuda/run' './alpaka/build/cuda/run'
   run 'Babashka' 'bb/run.clj' 'bb bb/run.clj'
   run 'C' './c/run' './c/run'
   run 'Clojure' './clojure/classes/run.class' "java -cp clojure/classes:$(clojure -Spath) run"
