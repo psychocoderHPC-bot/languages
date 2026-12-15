@@ -1,10 +1,12 @@
 #include "backend.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 extern "C" int levenshtein_c_main(int argc, char* argv[]);
@@ -12,7 +14,8 @@ extern "C" int levenshtein_c_main(int argc, char* argv[]);
 namespace {
 void usage(char const* program) {
     std::cerr << "Usage: " << program
-              << " [--list] [--backend api:deviceKind:executor] <run_ms> <warmup_ms> <input_file>\n"
+              << " [--list | --list-parsable] [--backend api:deviceKind:executor]"
+                 " <run_ms> <warmup_ms> <input_file>\n"
               << "The LEV_ALPAKA_BACKEND environment variable is used when --backend is omitted.\n";
 }
 } // namespace
@@ -24,6 +27,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     bool list = false;
+    bool listParsable = false;
     bool hasBackend = false;
     std::string requested;
     int firstPositional = argc;
@@ -32,6 +36,8 @@ int main(int argc, char* argv[]) {
         std::string_view arg{argv[i]};
         if (arg == "--list") {
             list = true;
+        } else if (arg == "--list-parsable") {
+            listParsable = true;
         } else if (arg == "--backend") {
             if (i + 1 >= argc) {
                 std::cerr << "--backend requires a value\n";
@@ -55,13 +61,27 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (list) {
+    if (list || listParsable) {
         auto const& names = lev::backendNames();
         if (names.empty()) {
             std::cerr << "No Alpaka backends available\n";
             return 1;
         }
-        for (auto const& name : names) std::cout << name << '\n';
+        if (!listParsable) {
+            for (auto const& name : names) std::cout << name << '\n';
+            return 0;
+        }
+        std::vector<std::pair<std::string, std::string>> rows;
+        for (auto const& name : names) {
+            std::string label = "Alpaka " + name;
+            if (name == "host:cpu:cpuSerial")
+                label = "Alpaka";
+            else if (name == "cuda:nvidiaGpu:gpuCuda")
+                label = "Alpaka CUDA";
+            rows.emplace_back(std::move(label), name);
+        }
+        std::sort(rows.begin(), rows.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        for (auto const& [label, name] : rows) std::cout << label << '\t' << name << '\n';
         return 0;
     }
 

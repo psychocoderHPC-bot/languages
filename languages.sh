@@ -29,7 +29,7 @@ function run_languages {
   #   'Language name' 'File that should exist' 'Command line'
   if [ -x ./alpaka/build/run ]; then
     local backend_list
-    if ! backend_list="$(./alpaka/build/run --list)"; then
+    if ! backend_list="$(./alpaka/build/run --list-parsable)"; then
       echo "Failed to list Alpaka backends" >&2
       return 1
     fi
@@ -37,20 +37,10 @@ function run_languages {
       echo "No Alpaka backends available" >&2
       return 1
     fi
-    local name backend cmd
+    local name backend
     while IFS=$'\t' read -r name backend; do
-      cmd="./alpaka/build/run --backend $(printf '%q' "$backend")"
-      run "$name" './alpaka/build/run' "$cmd"
-    done < <(
-      while IFS= read -r backend; do
-        case "$backend" in
-          host:cpu:cpuSerial) name='Alpaka' ;;
-          cuda:nvidiaGpu:gpuCuda) name='Alpaka CUDA' ;;
-          *) name="Alpaka $backend" ;;
-        esac
-        printf '%s\t%s\n' "$name" "$backend"
-      done <<< "${backend_list}" | LC_ALL=C sort -t $'\t' -k1,1
-    )
+      run "$name" './alpaka/build/run' "./alpaka/build/run --backend $(printf '%q' "$backend")"
+    done <<< "${backend_list}"
   else
     run 'Alpaka' './alpaka/build/run' './alpaka/build/run'
   fi
