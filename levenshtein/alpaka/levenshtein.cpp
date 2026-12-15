@@ -49,7 +49,7 @@ inline auto makeFrameSpec(auto const& device, Index count, auto executor) {
         frameWidth = std::clamp(count / (workers * blocksPerMultiProcessor), Index{1}, maxThreads);
         if (frameWidth >= warpSize) frameWidth = (frameWidth / warpSize) * warpSize;
     }
-    Index const frames = (count + frameWidth - 1) / frameWidth;
+    Index const frames = divCeil(count, frameWidth);
     return onHost::FrameSpec{Vec{frames}, Vec{frameWidth}, executor};
 }
 
@@ -66,7 +66,7 @@ struct Engine {
         unsigned extent;
 
         template<class V>
-        ALPAKA_FN_ACC V at(unsigned i) const {
+        ALPAKA_FN_ACC constexpr V at(unsigned i) const {
             V v;
             v.copyFrom(chars + Index(i) * lanes, AutoAligned{});
             return v;
@@ -77,21 +77,21 @@ struct Engine {
     static constexpr unsigned tile = getApi(backend) == api::host ? 1u : 2u;
 
     template<unsigned N, class F>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC static void unroll(F f) {
+    ALPAKA_FN_ACC static constexpr void unroll(F f) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             (f(std::integral_constant<unsigned,I>{}), ...);
         }(std::make_index_sequence<N>{});
     }
 
     template<class V>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC static V step(V left, V above, V diagonal, V x, V y) {
+    ALPAKA_FN_ACC static constexpr V step(V left, V above, V diagonal, V x, V y) {
         V cost = V::fill(1);
         where(x == y, cost) = Cell(0);
         return (left.min(above) + V::fill(1)).min(diagonal + cost);
     }
 
     template<class V>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC static unsigned nextEnd(Strings rows, unsigned i) {
+    ALPAKA_FN_ACC static constexpr unsigned nextEnd(Strings rows, unsigned i) {
         unsigned end = rows.extent;
         for (unsigned l = 0; l < V::width(); ++l)
             if (rows.lengths[l] > i && rows.lengths[l] < end)
@@ -100,7 +100,7 @@ struct Engine {
     }
 
     template<unsigned K, class V>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC static void advance(
+    ALPAKA_FN_ACC static constexpr void advance(
         Strings columns, V const* prev, V* curr, unsigned base, V& diagonal,
         V& l0, V& l1, V& l2, V& l3, V y0, V y1, V y2, V y3) {
         unsigned const j = base + K;
@@ -122,7 +122,7 @@ struct Engine {
     // Two full rows in workspace storage. Only the tile's live values
     // are register candidates. The tile count depends on the input.
     template<class V>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC static V tiledDistance(Strings columns, Strings rows, V* storage) {
+    ALPAKA_FN_ACC static constexpr V tiledDistance(Strings columns, Strings rows, V* storage) {
         Index const pitch = Index(columns.extent)+1;
         V* prev = storage;
         V* curr = storage + pitch;
@@ -213,7 +213,7 @@ struct Engine {
                 job.n = std::max(job.n,unsigned(job.rows[l]));
             }
             // Pad the column axis only. Every tile is safe to load in full.
-            job.m = ((job.m + tile - 1) / tile) * tile;
+            job.m = divCeil(job.m, tile) * tile;
             size += std::max(Index{1}, Index(job.m) + job.n)*lanes;
         }
         static thread_local auto device = onHost::makeDeviceSelector(onHost::DeviceSpec{backend}).makeDevice(0);
@@ -251,7 +251,7 @@ struct Engine {
 
         Index maxColumnLength = 0;
         for (auto const& p : pairs) maxColumnLength = std::max(maxColumnLength, p.x.size());
-        maxColumnLength = ((maxColumnLength + tile - 1) / tile) * tile;
+        maxColumnLength = divCeil(maxColumnLength, Index{tile}) * tile;
         Index const maxPitch = maxColumnLength + 1;
 
         auto const spec = makeFrameSpec(device, count, executor);
