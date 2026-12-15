@@ -11,6 +11,7 @@ struct distances_result_t {
 
 namespace lev {
 void initialize(char const* program);
+std::string const& loadError() noexcept;
 std::vector<std::string> const& backendNames();
 bool selectBackend(std::string_view name) noexcept;
 std::string_view selectedBackend() noexcept;

@@ -1,6 +1,7 @@
 #include "backend.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -18,6 +19,10 @@ void usage(char const* program) {
 
 int main(int argc, char* argv[]) {
     lev::initialize(argv[0]);
+    if (!lev::loadError().empty()) {
+        std::cerr << lev::loadError() << '\n';
+        return 1;
+    }
     bool list = false;
     bool hasBackend = false;
     std::string requested;
@@ -51,7 +56,12 @@ int main(int argc, char* argv[]) {
     }
 
     if (list) {
-        for (auto const& name : lev::backendNames()) std::cout << name << '\n';
+        auto const& names = lev::backendNames();
+        if (names.empty()) {
+            std::cerr << "No Alpaka backends available\n";
+            return 1;
+        }
+        for (auto const& name : names) std::cout << name << '\n';
         return 0;
     }
 
@@ -62,7 +72,11 @@ int main(int argc, char* argv[]) {
 
     auto const selected = lev::selectedBackend();
     if (selected.empty()) {
-        std::cerr << "Unknown Alpaka backend in LEV_ALPAKA_BACKEND. Use --list.\n";
+        char const* env = std::getenv("LEV_ALPAKA_BACKEND");
+        if (env && *env)
+            std::cerr << "Unknown Alpaka backend in LEV_ALPAKA_BACKEND: '" << env << "'. Use --list.\n";
+        else
+            std::cerr << "No Alpaka backend selected. Use --list.\n";
         return 2;
     }
     if (!lev::backendAvailable(selected)) {

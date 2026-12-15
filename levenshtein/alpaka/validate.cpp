@@ -101,6 +101,10 @@ int runValidation(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     lev::initialize(argv[0]);
+    if (!lev::loadError().empty()) {
+        std::cerr << lev::loadError() << '\n';
+        return 1;
+    }
     bool tested = false;
     for (auto const& name : lev::backendNames()) {
         if (!lev::backendAvailable(name)) {
