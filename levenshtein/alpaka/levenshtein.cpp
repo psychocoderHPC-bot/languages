@@ -1,0 +1,329 @@
+// Wagner-Fischer for the bddicken/languages C driver, alpaka 3.0.
+#include "backendRegistry.hpp"
+
+#include <alpaka/alpaka.hpp>
+#include <alpaka/onAcc/SimdAlgo.hpp>
+#include <alpaka/SimdWhereExpr.hpp>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <stdexcept>
+#include <limits>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace alpaka;
+using namespace lev::alpaka;
+struct Pair { std::string_view x, y; Index dest; };
+struct WordInfo {
+    std::string_view word;
+    std::array<std::uint64_t, 4> letters{};
+    bool uniform = true;
+    unsigned char byte = 0;
+};
+constexpr unsigned maxColumns = 1024;
+
+// Only input/output storage is reused. Each distance call owns both DP rows.
+template<class Allocate>
+auto& bufferFor(Index n, Allocate allocate) {
+    static thread_local auto buffer = allocate(n);
+    if (buffer.getExtents().x() < n) buffer = allocate(n);
+    return buffer;
+}
+
+/// Choose a frame specification from the device properties.
+/// Each frame item is one SIMD pack, not one warp, so a warp-sized frame leaves small packs
+/// spread over only a few blocks. Spread them over a few blocks per multiprocessor instead.
+inline auto makeFrameSpec(auto const& device, Index count, auto executor) {
+    auto const props = device.getDeviceProperties();
+    Index const warpSize = std::max(Index{1}, Index(props.warpSize));
+    Index frameWidth = Index{1};
+    if (warpSize > 1) {
+        constexpr Index blocksPerMultiProcessor = 2;
+        Index const workers = std::max(Index{1}, Index(props.multiProcessorCount));
+        Index const maxThreads = std::max(Index{1}, Index(props.maxThreadsPerBlock));
+        frameWidth = std::clamp(count / (workers * blocksPerMultiProcessor), Index{1}, maxThreads);
+        if (frameWidth >= warpSize) frameWidth = (frameWidth / warpSize) * warpSize;
+    }
+    Index const frames = divCeil(count, frameWidth);
+    return onHost::FrameSpec{Vec{frames}, Vec{frameWidth}, executor};
+}
+
+template<std::size_t BackendIndex, class Cell>
+struct Engine {
+    static constexpr auto backend = std::get<BackendIndex>(backends);
+    static constexpr auto executor = getExecutor(backend);
+    static constexpr unsigned lanes = std::bit_floor(unsigned(getArchSimdWidth<Cell>(backend)));
+
+    // A view of one string per lane, with consecutive lanes at each character.
+    struct Strings {
+        Cell const* chars;
+        Cell const* lengths;
+        unsigned extent;
+
+        template<class V>
+        constexpr V at(unsigned i) const {
+            V v;
+            v.copyFrom(chars + Index(i) * lanes, AutoAligned{});
+            return v;
+        }
+    };
+
+    // One shared recurrence. This constant controls both padding and column expansion.
+    static constexpr unsigned tile = getApi(backend) == api::host ? 1u : 2u;
+
+    template<unsigned N, class F>
+    static constexpr void unroll(F f) {
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (f(std::integral_constant<unsigned,I>{}), ...);
+        }(std::make_index_sequence<N>{});
+    }
+
+    template<class V>
+    static constexpr V step(V left, V above, V diagonal, V x, V y) {
+        V cost = V::fill(1);
+        where(x == y, cost) = Cell(0);
+        return (left.min(above) + V::fill(1)).min(diagonal + cost);
+    }
+
+    template<class V>
+    static constexpr unsigned nextEnd(Strings rows, unsigned i) {
+        unsigned end = rows.extent;
+        for (unsigned l = 0; l < V::width(); ++l)
+            if (rows.lengths[l] > i && rows.lengths[l] < end)
+                end = rows.lengths[l];
+        return end;
+    }
+
+    template<unsigned K, class V>
+    static constexpr void advance(
+        Strings columns, V const* prev, V* curr, unsigned base, V& diagonal,
+        V& l0, V& l1, V& l2, V& l3, V y0, V y1, V y2, V y3) {
+        unsigned const j = base + K;
+        V const x = columns.template at<V>(j);
+        V const above = prev[j+1];
+        V const d0 = step(l0,above,diagonal,x,y0);
+        V const d1 = step(l1,d0,l0,x,y1);
+        V const d2 = step(l2,d1,l1,x,y2);
+        l3 = step(l3,d2,l2,x,y3);
+        curr[j+1] = l3;
+        diagonal = above;
+        l0 = d0;
+        l1 = d1;
+        l2 = d2;
+        if constexpr (K+1 < tile)
+            advance<K+1>(columns,prev,curr,base,diagonal,l0,l1,l2,l3,y0,y1,y2,y3);
+    }
+
+    // Two full rows in workspace storage. Only the tile's live values
+    // are register candidates. The tile count depends on the input.
+    template<class V>
+    static constexpr V tiledDistance(Strings columns, Strings rows, V* storage) {
+        Index const pitch = Index(columns.extent)+1;
+        V* prev = storage;
+        V* curr = storage + pitch;
+        V result = V::fill(0);
+        for (unsigned j = 0; j <= columns.extent; ++j) prev[j] = V::fill(j);
+        unsigned i = 0;
+        while (i < rows.extent) {
+            unsigned const end = nextEnd<V>(rows,i);
+            for (; i+4 <= end; i+=4) {
+                V const y0 = rows.template at<V>(i), y1 = rows.template at<V>(i+1);
+                V const y2 = rows.template at<V>(i+2), y3 = rows.template at<V>(i+3);
+                V l0 = V::fill(i+1), l1 = V::fill(i+2);
+                V l2 = V::fill(i+3), l3 = V::fill(i+4);
+                V diagonal = prev[0];
+                curr[0] = l3;
+                for (unsigned base = 0; base < columns.extent; base += tile) {
+                    advance<0>(columns,prev,curr,base,diagonal,l0,l1,l2,l3,y0,y1,y2,y3);
+                }
+                auto* tmp = prev;
+                prev = curr;
+                curr = tmp;
+            }
+            for (; i < end; ++i) {
+                V const y = rows.template at<V>(i);
+                curr[0] = V::fill(i+1);
+                for (unsigned base = 0; base < columns.extent; base += tile) {
+                    unroll<tile>([&](auto k) {
+                        unsigned const j = base + decltype(k)::value;
+                        curr[j+1] = step(curr[j],prev[j+1],prev[j],columns.template at<V>(j),y);
+                    });
+                }
+                auto* tmp = prev;
+                prev = curr;
+                curr = tmp;
+            }
+            for (unsigned l = 0; l < V::width(); ++l)
+                if (rows.lengths[l] == end)
+                    result[l] = prev[columns.lengths[l]][l];
+        }
+        return result;
+    }
+
+    struct Job {
+        Index offset;
+        unsigned m, n;
+        Cell cols[lanes], rows[lanes];
+    };
+
+    struct Compare {
+        ALPAKA_FN_ACC void operator()(onAcc::concepts::Acc auto const& acc, auto output,
+                                      Job const* jobs, Cell const* chars, Cell* workspace,
+                                      Index maxPitch, Index count, Index padded) const {
+            auto grid = onAcc::SimdAlgo{onAcc::worker::threadsInGrid};
+            grid.template concurrent<lanes * sizeof(Cell)>(acc, Vec{padded}, [&](auto const&, auto out) {
+                Index const i = out.getIdx().x();
+                if (i / lanes >= count) return;
+                auto const& job = jobs[i / lanes];
+                unsigned const l = i % lanes;
+                using V = Simd<Cell, decltype(out)::width()>;
+                constexpr unsigned width = decltype(out)::width();
+                V* storage = reinterpret_cast<V*>(
+                    workspace + (i / width) * 2 * maxPitch * width);
+                Strings x{chars + job.offset + l, job.cols + l, job.m};
+                Strings y{x.chars + Index(job.m) * lanes, job.rows + l, job.n};
+                out = tiledDistance<V>(x,y,storage);
+            }, output);
+        }
+    };
+
+    static void run(std::vector<Pair>& pairs, long* result) {
+        if (pairs.empty()) return;
+        // Group similar rectangles, with expensive work first.
+        auto key = [](Pair const& p) {
+            return std::tuple{std::bit_width(p.x.size()), p.y.size(), p.x.size()};
+        };
+        std::sort(pairs.begin(),pairs.end(),[&](auto const& a,auto const& b){return key(a)>key(b);});
+        Index const count = (pairs.size()+lanes-1)/lanes;
+        std::vector<Job> jobs(count);
+        Index size = 0;
+        for (Index i = 0; i < count; ++i) {
+            auto& job = jobs[i];
+            job.offset = size;
+            for (unsigned l = 0; l < lanes && i*lanes+l < pairs.size(); ++l) {
+                auto const& p = pairs[i*lanes+l];
+                job.cols[l] = Cell(p.x.size());
+                job.rows[l] = Cell(p.y.size());
+                job.m = std::max(job.m,unsigned(job.cols[l]));
+                job.n = std::max(job.n,unsigned(job.rows[l]));
+            }
+            // Pad the column axis only. Every tile is safe to load in full.
+            job.m = divCeil(job.m, tile) * tile;
+            size += std::max(Index{1}, Index(job.m) + job.n)*lanes;
+        }
+        static thread_local auto device = onHost::makeDeviceSelector(onHost::DeviceSpec{backend}).makeDevice(0);
+        static thread_local auto queue = device.makeQueue(queueKind::blocking);
+        auto& chars = bufferFor(size, [](Index len) { return onHost::allocMapped<Cell>(device,len); });
+
+        for (Index i = 0; i < pairs.size(); ++i) {
+            auto const& p = pairs[i];
+            auto const& job = jobs[i/lanes];
+            auto* ptr = chars.data()+job.offset+i%lanes;
+            Index j = 0;
+            for (; j < p.x.size(); ++j) ptr[j*lanes] = static_cast<unsigned char>(p.x[j]);
+            for (; j < job.m; ++j) ptr[j*lanes] = 0;
+            for (j = 0; j < p.y.size(); ++j) ptr[(job.m+j)*lanes] = static_cast<unsigned char>(p.y[j]);
+            for (; j < job.n; ++j) ptr[(job.m+j)*lanes] = 0;
+        }
+
+        for (Index i = pairs.size(); i < count*lanes; ++i)
+            for (Index j = jobs.back().offset + i%lanes; j < size; j += lanes)
+                chars.data()[j] = 0;
+
+        // Spread the largest packs across contiguous ranges on every backend.
+        auto& meta = bufferFor(count, [](Index len) { return onHost::allocMapped<Job>(device,len); });
+        std::vector<Index> order(count);
+        Index dest = 0;
+        for (Index k = 0; k < std::bit_ceil(count); ++k) {
+            Index src = 0;
+            for (Index bit = 1; bit < count; bit <<= 1)
+                src = 2*src + ((k & bit) != 0);
+            if (src < count) {
+                order[src] = dest;
+                meta.data()[dest++] = jobs[src];
+            }
+        }
+
+        Index maxColumnLength = 0;
+        for (auto const& p : pairs) maxColumnLength = std::max(maxColumnLength, p.x.size());
+        maxColumnLength = divCeil(maxColumnLength, Index{tile}) * tile;
+        Index const maxPitch = maxColumnLength + 1;
+
+        auto const spec = makeFrameSpec(device, count, executor);
+        Index const frameWidth = static_cast<Index>(spec.getFrameExtents().product());
+        Index const frames = static_cast<Index>(spec.getNumFrames().product());
+        Index const padded = frames*frameWidth*lanes;
+        auto& scores = bufferFor(padded, [](Index len) { return onHost::allocMapped<Cell>(device,len); });
+        auto& data = bufferFor(size, [](Index len) { return onHost::alloc<Cell>(device,len); });
+        auto& workspace = bufferFor((padded + lanes) * 2 * maxPitch,
+            [](Index len) { return onHost::alloc<Cell>(device,len); });
+        onHost::memcpy(queue,data,chars,size);
+        queue.enqueue(spec,KernelBundle{
+            Compare{},scores,meta.data(),data.data(),workspace.data(),maxPitch,count,padded});
+        onHost::wait(queue);
+        for (Index i = 0; i < pairs.size(); ++i) {
+            Cell score = scores.data()[order[i/lanes]*lanes + i%lanes];
+            if (score == std::numeric_limits<Cell>::max()) throw std::bad_alloc{};
+            result[pairs[i].dest] = score;
+        }
+    }
+};
+
+struct Compute {
+    template<std::size_t BackendIndex>
+    static void run(char** input, Index n, long* result) {
+        std::vector<WordInfo> words;
+        words.reserve(n);
+        for (Index i = 0; i < n; ++i) {
+            WordInfo info{input[i]};
+            if (!info.word.empty()) info.byte = static_cast<unsigned char>(info.word.front());
+            for (unsigned char c : info.word) {
+                info.letters[c / 64] |= std::uint64_t{1} << (c % 64);
+                info.uniform = info.uniform && c == info.byte;
+            }
+            words.push_back(info);
+        }
+        std::vector<Pair> compact, wide;
+        compact.reserve(n*(n-1)/2);
+        Index pos = 0;
+        for (Index i = 0; i < n; ++i)
+            for (Index j = i+1; j < n; ++j) {
+                auto const& a = words[i];
+                auto const& b = words[j];
+                Index const dest = pos++;
+                if (a.word.size() > static_cast<Index>(std::numeric_limits<int>::max())
+                    || b.word.size() > static_cast<Index>(std::numeric_limits<int>::max()))
+                    throw std::length_error("word too long");
+                if (a.uniform || b.uniform) {
+                    auto const& run = a.uniform ? a : b;
+                    auto const& other = a.uniform ? b : a;
+                    Index const hits = run.word.empty()
+                        ? 0
+                        : Index(std::count(other.word.begin(), other.word.end(), run.word.front()));
+                    result[dest] = static_cast<long>(
+                        std::max(run.word.size(), other.word.size()) - std::min(run.word.size(), hits));
+                    continue;
+                }
+                bool const disjoint = ((a.letters[0] & b.letters[0]) | (a.letters[1] & b.letters[1])
+                                       | (a.letters[2] & b.letters[2]) | (a.letters[3] & b.letters[3])) == 0;
+                if (disjoint) {
+                    result[dest] = static_cast<long>(std::max(a.word.size(), b.word.size()));
+                    continue;
+                }
+                auto x = a.word, y = b.word;
+                if (x.size() > y.size()) std::swap(x,y);
+                auto& batch = x.size() <= maxColumns && y.size() < UINT16_MAX ? compact : wide;
+                batch.push_back({x,y,dest});
+            }
+        Engine<BackendIndex, std::uint16_t>::run(compact,result);
+        Engine<BackendIndex, std::uint32_t>::run(wide,result);
+    }
+};
+} // namespace
+
+LEV_ALPAKA_DEFINE_BACKEND_EXPORTS(Compute)

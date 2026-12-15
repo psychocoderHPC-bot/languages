@@ -10,6 +10,7 @@ function clean_benchmark {
   rm c3/code
   rm c/{code,run}
   rm cpp/code
+  rm -rf alpaka/build
   rm go/code
   rm -rf jvm/{*.class,*.iprof}
   rm -rf java-native-image/{jvm.run,run,code,jvm.code,*.iprof}

@@ -5,6 +5,7 @@
 
 function compile_languages {
   #       'Language name' 'Directory that should exist' 'Command line'
+  compile 'Alpaka' 'alpaka' 'cmake -S alpaka -B alpaka/build -DCMAKE_BUILD_TYPE=Release -Dalpaka_HOST_MemPinningCanFail=ON $(command -v nvcc >/dev/null 2>&1 && printf "%s" "-Dalpaka_DEP_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${ALPAKA_CUDA_ARCH:-native}") && cmake --build alpaka/build -j'
   compile 'C' 'c' 'gcc -O3 -I../lib/c -c ../lib/c/benchmark.c -o c/benchmark.o && gcc -O3 -I../lib/c c/benchmark.o c/*.c -o c/run -lm'
   compile 'Clojure' 'clojure' '(cd clojure && mkdir -p classes && clojure -M -e "(compile (quote run))")'
   compile 'Clojure Native' 'clojure-native-image' '(cd clojure-native-image ; clojure -M:native-image-run --pgo-instrument -march=native) ; ./clojure-native-image/run -XX:ProfilesDumpFile=clojure-native-image/run.iprof 10000 2000 $(./check-output.sh -i) && (cd clojure-native-image ; clojure -M:native-image-run --pgo=run.iprof -march=native)'
@@ -26,6 +27,23 @@ function compile_languages {
 
 function run_languages {
   #   'Language name' 'File that should exist' 'Command line'
+  if [ -x ./alpaka/build/run ]; then
+    local backend_list
+    if ! backend_list="$(./alpaka/build/run --list-parsable)"; then
+      echo "Failed to list Alpaka backends" >&2
+      return 1
+    fi
+    if [ -z "${backend_list}" ]; then
+      echo "No Alpaka backends available" >&2
+      return 1
+    fi
+    local name backend
+    while IFS=$'\t' read -r name backend; do
+      run "$name" './alpaka/build/run' "./alpaka/build/run --backend $(printf '%q' "$backend")"
+    done <<< "${backend_list}"
+  else
+    run 'Alpaka' './alpaka/build/run' './alpaka/build/run'
+  fi
   run 'Babashka' 'bb/run.clj' 'bb bb/run.clj'
   run 'C' './c/run' './c/run'
   run 'Clojure' './clojure/classes/run.class' "java -cp clojure/classes:$(clojure -Spath) run"
