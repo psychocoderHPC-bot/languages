@@ -56,7 +56,7 @@ if(NOT alpaka_FOUND)
         include(FetchContent)
         FetchContent_Declare(alpaka
             GIT_REPOSITORY https://github.com/alpaka-group/alpaka.git
-            GIT_TAG 3.0.0
+            GIT_TAG dev_v3.x
             GIT_SHALLOW TRUE)
         FetchContent_MakeAvailable(alpaka)
     endif()
