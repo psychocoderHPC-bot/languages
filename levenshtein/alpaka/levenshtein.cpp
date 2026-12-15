@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <climits>
 #include <cstdint>
 #include <stdexcept>
 #include <limits>
@@ -279,7 +278,8 @@ struct Compute {
                 auto const& a = words[i];
                 auto const& b = words[j];
                 Index const dest = pos++;
-                if (a.word.size() > Index{INT_MAX} || b.word.size() > Index{INT_MAX})
+                if (a.word.size() > static_cast<Index>(std::numeric_limits<int>::max())
+                    || b.word.size() > static_cast<Index>(std::numeric_limits<int>::max()))
                     throw std::length_error("word too long");
                 if (a.uniform || b.uniform) {
                     auto const& run = a.uniform ? a : b;
