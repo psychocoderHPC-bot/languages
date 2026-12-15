@@ -8,7 +8,7 @@ This program aims to benchmark implementations of a function for [levenshtein di
 
 The benchmark involves two functions:
 
-1. The **distance** function, this is the one we are interested in benchmarking (where Wagner-Fisher is applied)
+1. The **distance** function, this is the one we are interested in benchmarking (where Wagner-Fischer is applied)
    * It should take two strings as its arguments, return the distance
    * It should not use pre-allocated memory
 3. The **distances** function, used to run the **distance** function with some variation of string lengths and content (mostly random gibberish)
