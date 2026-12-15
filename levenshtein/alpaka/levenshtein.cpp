@@ -1,6 +1,7 @@
 // Wagner-Fischer for the bddicken/languages C driver, alpaka 3.0.
 #include <alpaka/alpaka.hpp>
 #include <alpaka/onAcc/SimdAlgo.hpp>
+#include <alpaka/SimdWhereExpr.hpp>
 #include <algorithm>
 #include <bit>
 #include <climits>
@@ -66,7 +67,8 @@ struct Engine {
 
     template<class V>
     ALPAKA_FN_INLINE ALPAKA_FN_ACC static V step(V left, V above, V diagonal, V x, V y) {
-        V const cost = (x ^ y).min(V::fill(1));
+        V cost = V::fill(1);
+        where(x == y, cost) = Cell(0);
         return (left.min(above) + V::fill(1)).min(diagonal + cost);
     }
 
