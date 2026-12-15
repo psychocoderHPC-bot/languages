@@ -5,6 +5,7 @@
 #include <alpaka/onAcc/SimdAlgo.hpp>
 #include <alpaka/SimdWhereExpr.hpp>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <climits>
 #include <cstdint>
@@ -19,6 +20,12 @@ namespace {
 using namespace alpaka;
 using namespace lev::alpaka;
 struct Pair { std::string_view x, y; Index dest; };
+struct WordInfo {
+    std::string_view word;
+    std::array<std::uint64_t, 4> letters{};
+    bool uniform = true;
+    unsigned char byte = 0;
+};
 constexpr unsigned maxColumns = 1024;
 
 // Only input/output storage is reused. Each distance call owns both DP rows.
@@ -253,17 +260,47 @@ struct Engine {
 struct Compute {
     template<std::size_t BackendIndex>
     static void run(char** input, Index n, long* result) {
-        std::vector<std::string_view> words(input,input+n);
+        std::vector<WordInfo> words;
+        words.reserve(n);
+        for (Index i = 0; i < n; ++i) {
+            WordInfo info{input[i]};
+            if (!info.word.empty()) info.byte = static_cast<unsigned char>(info.word.front());
+            for (unsigned char c : info.word) {
+                info.letters[c / 64] |= std::uint64_t{1} << (c % 64);
+                info.uniform = info.uniform && c == info.byte;
+            }
+            words.push_back(info);
+        }
         std::vector<Pair> compact, wide;
         compact.reserve(n*(n-1)/2);
         Index pos = 0;
         for (Index i = 0; i < n; ++i)
-            for (Index j = i+1; j < n; ++j, ++pos) {
-                auto x = words[i], y = words[j];
+            for (Index j = i+1; j < n; ++j) {
+                auto const& a = words[i];
+                auto const& b = words[j];
+                Index const dest = pos++;
+                if (a.word.size() > Index{INT_MAX} || b.word.size() > Index{INT_MAX})
+                    throw std::length_error("word too long");
+                if (a.uniform || b.uniform) {
+                    auto const& run = a.uniform ? a : b;
+                    auto const& other = a.uniform ? b : a;
+                    Index const hits = run.word.empty()
+                        ? 0
+                        : Index(std::count(other.word.begin(), other.word.end(), run.word.front()));
+                    result[dest] = static_cast<long>(
+                        std::max(run.word.size(), other.word.size()) - std::min(run.word.size(), hits));
+                    continue;
+                }
+                bool const disjoint = ((a.letters[0] & b.letters[0]) | (a.letters[1] & b.letters[1])
+                                       | (a.letters[2] & b.letters[2]) | (a.letters[3] & b.letters[3])) == 0;
+                if (disjoint) {
+                    result[dest] = static_cast<long>(std::max(a.word.size(), b.word.size()));
+                    continue;
+                }
+                auto x = a.word, y = b.word;
                 if (x.size() > y.size()) std::swap(x,y);
-                if (y.size() > INT_MAX) throw std::length_error("word too long");
                 auto& batch = x.size() <= maxColumns && y.size() < UINT16_MAX ? compact : wide;
-                batch.push_back({x,y,pos});
+                batch.push_back({x,y,dest});
             }
         Engine<BackendIndex, std::uint16_t>::run(compact,result);
         Engine<BackendIndex, std::uint32_t>::run(wide,result);
