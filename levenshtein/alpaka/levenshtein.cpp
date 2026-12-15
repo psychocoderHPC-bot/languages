@@ -35,6 +35,24 @@ auto& bufferFor(Index n, Allocate allocate) {
     return buffer;
 }
 
+/// Choose a frame specification from the device properties.
+/// Each frame item is one SIMD pack, not one warp, so a warp-sized frame leaves small packs
+/// spread over only a few blocks. Spread them over a few blocks per multiprocessor instead.
+inline auto makeFrameSpec(auto const& device, Index count, auto executor) {
+    auto const props = device.getDeviceProperties();
+    Index const warpSize = std::max(Index{1}, Index(props.warpSize));
+    Index frameWidth = Index{1};
+    if (warpSize > 1) {
+        constexpr Index blocksPerMultiProcessor = 2;
+        Index const workers = std::max(Index{1}, Index(props.multiProcessorCount));
+        Index const maxThreads = std::max(Index{1}, Index(props.maxThreadsPerBlock));
+        frameWidth = std::clamp(count / (workers * blocksPerMultiProcessor), Index{1}, maxThreads);
+        if (frameWidth >= warpSize) frameWidth = (frameWidth / warpSize) * warpSize;
+    }
+    Index const frames = (count + frameWidth - 1) / frameWidth;
+    return onHost::FrameSpec{Vec{frames}, Vec{frameWidth}, executor};
+}
+
 template<std::size_t BackendIndex, class Cell>
 struct Engine {
     static constexpr auto backend = std::get<BackendIndex>(backends);
@@ -236,9 +254,9 @@ struct Engine {
         maxColumnLength = ((maxColumnLength + tile - 1) / tile) * tile;
         Index const maxPitch = maxColumnLength + 1;
 
-        Index const frameWidth = std::max(Index{1},Index(device.getDeviceProperties().warpSize));
-        Index const frames = (count+frameWidth-1)/frameWidth;
-        auto const spec = onHost::FrameSpec{Vec{frames},Vec{frameWidth},executor};
+        auto const spec = makeFrameSpec(device, count, executor);
+        Index const frameWidth = static_cast<Index>(spec.getFrameExtents().product());
+        Index const frames = static_cast<Index>(spec.getNumFrames().product());
         Index const padded = frames*frameWidth*lanes;
         auto& scores = bufferFor(padded, [](Index len) { return onHost::allocMapped<Cell>(device,len); });
         auto& data = bufferFor(size, [](Index len) { return onHost::alloc<Cell>(device,len); });
