@@ -271,11 +271,6 @@ void compute(char** input, Index n, long* result) {
 using ComputeFn = void (*)(char**, Index, long*);
 
 template<std::size_t BackendIndex>
-void computeFor(char** input, Index n, long* result) {
-    compute<BackendIndex>(input, n, result);
-}
-
-template<std::size_t BackendIndex>
 bool availableFor() noexcept {
     try {
         auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{std::get<BackendIndex>(backends)});
@@ -295,13 +290,6 @@ std::string lowerFirst(std::string value) {
     return value;
 }
 
-std::string foldAscii(std::string_view value) {
-    std::string folded(value);
-    for (char& c : folded)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    return folded;
-}
-
 template<std::size_t BackendIndex>
 std::string backendName() {
     auto const& backend = std::get<BackendIndex>(backends);
@@ -313,15 +301,13 @@ std::string backendName() {
 
 struct BackendEntry {
     std::string name;
-    std::string key;
     ComputeFn compute;
     bool (*available)() noexcept;
 };
 
 template<std::size_t BackendIndex>
 BackendEntry makeEntry() {
-    auto name = backendName<BackendIndex>();
-    return {name, foldAscii(name), &computeFor<BackendIndex>, &availableFor<BackendIndex>};
+    return {backendName<BackendIndex>(), &compute<BackendIndex>, &availableFor<BackendIndex>};
 }
 
 template<std::size_t... BackendIndex>

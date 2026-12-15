@@ -5,11 +5,10 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <filesystem>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #ifndef LEV_ALPAKA_BUILT_APIS
@@ -22,176 +21,94 @@ using NameFn = char const* (*)(int) noexcept;
 using AvailableFn = int (*)(int) noexcept;
 using ComputeFn = distances_result_t* (*)(int, char**, int) noexcept;
 
-struct ApiLibrary {
-    void* handle;
-    CountFn count;
-    NameFn name;
+struct Entry {
+    std::string name;
+    int local;
     AvailableFn available;
     ComputeFn compute;
 };
 
-struct Entry {
-    std::string name;
-    std::string key;
-    int local;
-    AvailableFn availableFn;
-    ComputeFn computeFn;
+struct State {
+    std::vector<Entry> entries;
+    std::string errors;
+    std::string program;
+    std::atomic<int> selected{-1};
+    std::once_flag once;
 };
 
-std::vector<ApiLibrary>& libraries() {
-    static std::vector<ApiLibrary> libs;
-    return libs;
-}
-
-std::vector<Entry>& entries() {
-    static std::vector<Entry> result;
-    return result;
-}
-
-std::string& programPath() {
-    static std::string path;
-    return path;
-}
-
-std::string& loadErrors() {
-    static std::string errors;
-    return errors;
-}
-
-std::once_flag& loadFlag() {
-    static std::once_flag flag;
-    return flag;
-}
-
-std::string toLower(std::string value) {
-    for (char& c : value)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+State& state() {
+    static State value;
     return value;
 }
 
-std::string foldAscii(std::string_view value) {
-    std::string result(value);
-    for (char& c : result)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    return result;
-}
-
-void* openLibrary(std::string const& name) {
-    return dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
-}
-
-std::string openError() {
-    char const* error = dlerror();
-    return error ? std::string(error) : std::string("unknown error");
-}
-
-void closeLibrary(void* handle) {
-    dlclose(handle);
-}
-
-void* lookupSymbol(void* handle, char const* name) {
-    return dlsym(handle, name);
-}
-
-void addLoadError(std::string message) {
-    auto& errors = loadErrors();
-    if (!errors.empty()) errors += '\n';
-    errors += std::move(message);
-}
-
 std::string executableDirectory() {
-    std::string path;
     char buffer[4096];
     ssize_t const length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
-    if (length > 0) {
-        buffer[length] = '\0';
-        path = buffer;
-    }
-    if (path.empty()) path = programPath();
-    std::filesystem::path directory = std::filesystem::path(path).parent_path();
-    if (directory.empty()) directory = std::filesystem::current_path();
-    return directory.string();
-}
-
-std::vector<std::string> builtApis() {
-    std::vector<std::string> result;
-    std::string_view list = LEV_ALPAKA_BUILT_APIS;
-    std::size_t start = 0;
-    while (start <= list.size()) {
-        auto const separator = list.find(',', start);
-        auto const token = list.substr(start, separator == std::string_view::npos
-                                                ? std::string_view::npos
-                                                : separator - start);
-        if (!token.empty()) result.emplace_back(token);
-        if (separator == std::string_view::npos) break;
-        start = separator + 1;
-    }
-    return result;
+    std::string path = length > 0 ? std::string(buffer, static_cast<std::size_t>(length)) : state().program;
+    auto const slash = path.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    return slash == 0 ? "/" : path.substr(0, slash);
 }
 
 void loadLibraries() {
+    auto& current = state();
     auto const directory = executableDirectory();
-    for (auto const& api : builtApis()) {
-        auto const path = (std::filesystem::path(directory) / ("liblevenshtein_alpaka_" + api + ".so")).string();
-        void* handle = openLibrary(path);
+    std::stringstream stream{LEV_ALPAKA_BUILT_APIS};
+    std::string api;
+    while (std::getline(stream, api, ',')) {
+        if (api.empty()) continue;
+        std::string path = directory;
+        if (path.back() != '/') path += '/';
+        path += "liblevenshtein_alpaka_" + api + ".so";
+
+        void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
-            addLoadError("Failed to load Alpaka backend library '" + path + "': " + openError());
+            char const* error = dlerror();
+            if (!current.errors.empty()) current.errors += '\n';
+            current.errors += "Failed to load Alpaka backend library '" + path + "': "
+                + (error ? error : "unknown error");
             continue;
         }
 
-        ApiLibrary lib{};
-        lib.handle = handle;
-        lib.count = reinterpret_cast<CountFn>(lookupSymbol(handle, "lev_alpaka_backend_count"));
-        lib.name = reinterpret_cast<NameFn>(lookupSymbol(handle, "lev_alpaka_backend_name"));
-        lib.available = reinterpret_cast<AvailableFn>(lookupSymbol(handle, "lev_alpaka_backend_available"));
-        lib.compute = reinterpret_cast<ComputeFn>(lookupSymbol(handle, "lev_alpaka_compute"));
-        if (!lib.count || !lib.name || !lib.available || !lib.compute) {
-            addLoadError("Missing Alpaka backend symbol in '" + path + "'");
-            closeLibrary(handle);
+        auto count = reinterpret_cast<CountFn>(dlsym(handle, "lev_alpaka_backend_count"));
+        auto name = reinterpret_cast<NameFn>(dlsym(handle, "lev_alpaka_backend_name"));
+        auto available = reinterpret_cast<AvailableFn>(dlsym(handle, "lev_alpaka_backend_available"));
+        auto compute = reinterpret_cast<ComputeFn>(dlsym(handle, "lev_alpaka_compute"));
+        if (!count || !name || !available || !compute) {
+            if (!current.errors.empty()) current.errors += '\n';
+            current.errors += "Missing Alpaka backend symbol in '" + path + "'";
+            dlclose(handle);
             continue;
         }
 
-        libraries().push_back(lib);
-        int const count = lib.count();
-        for (int i = 0; i < count; ++i) {
-            char const* name = lib.name(i);
-            if (!name) continue;
-            Entry entry;
-            entry.name = name;
-            entry.key = foldAscii(entry.name);
-            entry.local = i;
-            entry.availableFn = lib.available;
-            entry.computeFn = lib.compute;
-            entries().push_back(std::move(entry));
+        for (int i = 0; i < count(); ++i) {
+            char const* backend = name(i);
+            if (backend) current.entries.push_back({backend, i, available, compute});
         }
     }
 }
 
 void ensureLoaded() noexcept {
     try {
-        std::call_once(loadFlag(), loadLibraries);
+        std::call_once(state().once, loadLibraries);
     } catch (...) {
-        addLoadError("Failed to initialize Alpaka backend libraries");
+        auto& errors = state().errors;
+        if (!errors.empty()) errors += '\n';
+        errors += "Failed to initialize Alpaka backend libraries";
     }
 }
 
-std::atomic<int>& selectedIndex() noexcept {
-    static std::atomic<int> index{-1};
-    return index;
-}
-
 int findBackendIndex(std::string_view name) noexcept {
-    auto const key = foldAscii(name);
-    auto const& list = entries();
-    for (std::size_t i = 0; i < list.size(); ++i)
-        if (list[i].key == key) return static_cast<int>(i);
+    auto const& entries = state().entries;
+    for (std::size_t i = 0; i < entries.size(); ++i)
+        if (entries[i].name == name) return static_cast<int>(i);
     return -1;
 }
 
 int resolveSelectedIndex() noexcept {
     ensureLoaded();
-    auto& index = selectedIndex();
-    int selected = index.load(std::memory_order_acquire);
+    auto& current = state();
+    int selected = current.selected.load(std::memory_order_acquire);
     if (selected >= 0) return selected;
 
     char const* env = std::getenv("LEV_ALPAKA_BACKEND");
@@ -200,12 +117,12 @@ int resolveSelectedIndex() noexcept {
         resolved = findBackendIndex(env);
         if (resolved < 0) return -1;
     } else {
-        if (entries().empty()) return -1;
+        if (current.entries.empty()) return -1;
         resolved = 0;
     }
 
     int expected = -1;
-    if (index.compare_exchange_strong(
+    if (current.selected.compare_exchange_strong(
             expected,
             resolved,
             std::memory_order_acq_rel,
@@ -217,20 +134,20 @@ int resolveSelectedIndex() noexcept {
 
 namespace lev {
 void initialize(char const* program) {
-    if (program && *program) programPath() = program;
+    if (program && *program) state().program = program;
     ensureLoaded();
 }
 
 std::string const& loadError() noexcept {
     ensureLoaded();
-    return loadErrors();
+    return state().errors;
 }
 
 std::vector<std::string> const& backendNames() {
     ensureLoaded();
     static auto const names = [] {
         std::vector<std::string> result;
-        for (auto const& entry : entries()) result.push_back(entry.name);
+        for (auto const& entry : state().entries) result.push_back(entry.name);
         return result;
     }();
     return names;
@@ -240,32 +157,28 @@ bool selectBackend(std::string_view name) noexcept {
     ensureLoaded();
     int const index = findBackendIndex(name);
     if (index < 0) return false;
-    selectedIndex().store(index, std::memory_order_release);
+    state().selected.store(index, std::memory_order_release);
     return true;
 }
 
 std::string_view selectedBackend() noexcept {
     int const index = resolveSelectedIndex();
     if (index < 0) return {};
-    return entries()[static_cast<std::size_t>(index)].name;
+    return state().entries[static_cast<std::size_t>(index)].name;
 }
 
 bool backendAvailable(std::string_view name) noexcept {
     ensureLoaded();
     int const index = findBackendIndex(name);
     if (index < 0) return false;
-    auto const& entry = entries()[static_cast<std::size_t>(index)];
-    try {
-        return entry.availableFn(entry.local) != 0;
-    } catch (...) {
-        return false;
-    }
+    auto const& entry = state().entries[static_cast<std::size_t>(index)];
+    return entry.available(entry.local) != 0;
 }
 } // namespace lev
 
 extern "C" distances_result_t* distances(char** words, int count) noexcept {
     int const index = resolveSelectedIndex();
     if (index < 0) return nullptr;
-    auto const& entry = entries()[static_cast<std::size_t>(index)];
-    return entry.computeFn(entry.local, words, count);
+    auto const& entry = state().entries[static_cast<std::size_t>(index)];
+    return entry.compute(entry.local, words, count);
 }
