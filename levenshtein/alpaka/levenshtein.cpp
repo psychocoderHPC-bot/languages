@@ -66,7 +66,7 @@ struct Engine {
         unsigned extent;
 
         template<class V>
-        ALPAKA_FN_ACC constexpr V at(unsigned i) const {
+        constexpr V at(unsigned i) const {
             V v;
             v.copyFrom(chars + Index(i) * lanes, AutoAligned{});
             return v;
@@ -77,21 +77,21 @@ struct Engine {
     static constexpr unsigned tile = getApi(backend) == api::host ? 1u : 2u;
 
     template<unsigned N, class F>
-    ALPAKA_FN_ACC static constexpr void unroll(F f) {
+    static constexpr void unroll(F f) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             (f(std::integral_constant<unsigned,I>{}), ...);
         }(std::make_index_sequence<N>{});
     }
 
     template<class V>
-    ALPAKA_FN_ACC static constexpr V step(V left, V above, V diagonal, V x, V y) {
+    static constexpr V step(V left, V above, V diagonal, V x, V y) {
         V cost = V::fill(1);
         where(x == y, cost) = Cell(0);
         return (left.min(above) + V::fill(1)).min(diagonal + cost);
     }
 
     template<class V>
-    ALPAKA_FN_ACC static constexpr unsigned nextEnd(Strings rows, unsigned i) {
+    static constexpr unsigned nextEnd(Strings rows, unsigned i) {
         unsigned end = rows.extent;
         for (unsigned l = 0; l < V::width(); ++l)
             if (rows.lengths[l] > i && rows.lengths[l] < end)
@@ -100,7 +100,7 @@ struct Engine {
     }
 
     template<unsigned K, class V>
-    ALPAKA_FN_ACC static constexpr void advance(
+    static constexpr void advance(
         Strings columns, V const* prev, V* curr, unsigned base, V& diagonal,
         V& l0, V& l1, V& l2, V& l3, V y0, V y1, V y2, V y3) {
         unsigned const j = base + K;
@@ -122,7 +122,7 @@ struct Engine {
     // Two full rows in workspace storage. Only the tile's live values
     // are register candidates. The tile count depends on the input.
     template<class V>
-    ALPAKA_FN_ACC static constexpr V tiledDistance(Strings columns, Strings rows, V* storage) {
+    static constexpr V tiledDistance(Strings columns, Strings rows, V* storage) {
         Index const pitch = Index(columns.extent)+1;
         V* prev = storage;
         V* curr = storage + pitch;
