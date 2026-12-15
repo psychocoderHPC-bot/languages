@@ -104,13 +104,11 @@ struct Engine {
             advance<K+1>(columns,prev,curr,base,diagonal,l0,l1,l2,l3,y0,y1,y2,y3);
     }
 
-    // Two full rows in per-call storage. Only the tile's live values
+    // Two full rows in workspace storage. Only the tile's live values
     // are register candidates. The tile count depends on the input.
     template<class V>
-    ALPAKA_FN_INLINE ALPAKA_FN_ACC static V tiledDistance(Strings columns, Strings rows) {
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC static V tiledDistance(Strings columns, Strings rows, V* storage) {
         Index const pitch = Index(columns.extent)+1;
-        V* storage = new V[2*pitch];
-        if (!storage) return V::fill(std::numeric_limits<Cell>::max());
         V* prev = storage;
         V* curr = storage + pitch;
         V result = V::fill(0);
@@ -149,7 +147,6 @@ struct Engine {
                 if (rows.lengths[l] == end)
                     result[l] = prev[columns.lengths[l]][l];
         }
-        delete[] storage;
         return result;
     }
 
@@ -161,7 +158,8 @@ struct Engine {
 
     struct Compare {
         ALPAKA_FN_ACC void operator()(onAcc::concepts::Acc auto const& acc, auto output,
-                                      Job const* jobs, Cell const* chars, Index count, Index padded) const {
+                                      Job const* jobs, Cell const* chars, Cell* workspace,
+                                      Index maxPitch, Index count, Index padded) const {
             auto grid = onAcc::SimdAlgo{onAcc::worker::threadsInGrid};
             grid.template concurrent<lanes * sizeof(Cell)>(acc, Vec{padded}, [&](auto const&, auto out) {
                 Index const i = out.getIdx().x();
@@ -169,9 +167,12 @@ struct Engine {
                 auto const& job = jobs[i / lanes];
                 unsigned const l = i % lanes;
                 using V = Simd<Cell, decltype(out)::width()>;
+                constexpr unsigned width = decltype(out)::width();
+                V* storage = reinterpret_cast<V*>(
+                    workspace + (i / width) * 2 * maxPitch * width);
                 Strings x{chars + job.offset + l, job.cols + l, job.m};
                 Strings y{x.chars + Index(job.m) * lanes, job.rows + l, job.n};
-                out = tiledDistance<V>(x,y);
+                out = tiledDistance<V>(x,y,storage);
             }, output);
         }
     };
@@ -233,14 +234,22 @@ struct Engine {
             }
         }
 
+        Index maxColumnLength = 0;
+        for (auto const& p : pairs) maxColumnLength = std::max(maxColumnLength, p.x.size());
+        maxColumnLength = ((maxColumnLength + tile - 1) / tile) * tile;
+        Index const maxPitch = maxColumnLength + 1;
+
         Index const frameWidth = std::max(Index{1},Index(device.getDeviceProperties().warpSize));
         Index const frames = (count+frameWidth-1)/frameWidth;
         auto const spec = onHost::FrameSpec{Vec{frames},Vec{frameWidth},executor};
         Index const padded = frames*frameWidth*lanes;
         auto& scores = bufferFor(padded, [](Index len) { return onHost::allocMapped<Cell>(device,len); });
         auto& data = bufferFor(size, [](Index len) { return onHost::alloc<Cell>(device,len); });
+        auto& workspace = bufferFor((padded + lanes) * 2 * maxPitch,
+            [](Index len) { return onHost::alloc<Cell>(device,len); });
         onHost::memcpy(queue,data,chars,size);
-        queue.enqueue(spec,KernelBundle{Compare{},scores,meta.data(),data.data(),count,padded});
+        queue.enqueue(spec,KernelBundle{
+            Compare{},scores,meta.data(),data.data(),workspace.data(),maxPitch,count,padded});
         onHost::wait(queue);
         for (Index i = 0; i < pairs.size(); ++i) {
             Cell score = scores.data()[order[i/lanes]*lanes + i%lanes];
