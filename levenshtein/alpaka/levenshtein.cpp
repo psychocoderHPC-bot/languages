@@ -1,5 +1,5 @@
 // Wagner-Fischer for the bddicken/languages C driver, alpaka 3.0.
-#include "backend.hpp"
+#include "backendRegistry.hpp"
 
 #include <alpaka/alpaka.hpp>
 #include <alpaka/onAcc/SimdAlgo.hpp>
@@ -8,25 +8,16 @@
 #include <bit>
 #include <climits>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <limits>
-#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
-#include <type_traits>
 #include <vector>
 
 namespace {
 using namespace alpaka;
-using Index = std::size_t;
-constexpr auto usedApi = api::ALPAKA_USE_API{};
-constexpr auto deviceSpecs = alpaka::meta::filter(
-    [](auto const& spec) constexpr
-    { return std::is_same_v<ALPAKA_TYPEOF(getApi(spec)), ALPAKA_TYPEOF(usedApi)>; },
-    onHost::enabledDeviceSpecs);
-constexpr auto backends = onHost::allBackends(deviceSpecs, exec::enabledExecutors);
+using namespace lev::alpaka;
 struct Pair { std::string_view x, y; Index dest; };
 constexpr unsigned maxColumns = 1024;
 
@@ -259,108 +250,25 @@ struct Engine {
     }
 };
 
-template<std::size_t BackendIndex>
-void compute(char** input, Index n, long* result) {
-    std::vector<std::string_view> words(input,input+n);
-    std::vector<Pair> compact, wide;
-    compact.reserve(n*(n-1)/2);
-    Index pos = 0;
-    for (Index i = 0; i < n; ++i)
-        for (Index j = i+1; j < n; ++j, ++pos) {
-            auto x = words[i], y = words[j];
-            if (x.size() > y.size()) std::swap(x,y);
-            if (y.size() > INT_MAX) throw std::length_error("word too long");
-            auto& batch = x.size() <= maxColumns && y.size() < UINT16_MAX ? compact : wide;
-            batch.push_back({x,y,pos});
-        }
-    Engine<BackendIndex, std::uint16_t>::run(compact,result);
-    Engine<BackendIndex, std::uint32_t>::run(wide,result);
-}
-
-using ComputeFn = void (*)(char**, Index, long*);
-
-template<std::size_t BackendIndex>
-bool availableFor() noexcept {
-    try {
-        auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{std::get<BackendIndex>(backends)});
-        if (!selector.isAvailable()) return false;
-        auto device = selector.makeDevice(0);
-        auto probe = onHost::alloc<std::uint8_t>(device, Index{1});
-        alpaka::unused(probe);
-        return true;
-    } catch (...) {
-        return false;
+struct Compute {
+    template<std::size_t BackendIndex>
+    static void run(char** input, Index n, long* result) {
+        std::vector<std::string_view> words(input,input+n);
+        std::vector<Pair> compact, wide;
+        compact.reserve(n*(n-1)/2);
+        Index pos = 0;
+        for (Index i = 0; i < n; ++i)
+            for (Index j = i+1; j < n; ++j, ++pos) {
+                auto x = words[i], y = words[j];
+                if (x.size() > y.size()) std::swap(x,y);
+                if (y.size() > INT_MAX) throw std::length_error("word too long");
+                auto& batch = x.size() <= maxColumns && y.size() < UINT16_MAX ? compact : wide;
+                batch.push_back({x,y,pos});
+            }
+        Engine<BackendIndex, std::uint16_t>::run(compact,result);
+        Engine<BackendIndex, std::uint32_t>::run(wide,result);
     }
-}
-
-std::string lowerFirst(std::string value) {
-    if (!value.empty() && value.front() >= 'A' && value.front() <= 'Z')
-        value.front() = char(value.front() - 'A' + 'a');
-    return value;
-}
-
-template<std::size_t BackendIndex>
-std::string backendName() {
-    auto const& backend = std::get<BackendIndex>(backends);
-    auto const spec = onHost::DeviceSpec{backend};
-    return lowerFirst(std::string(onHost::getName(spec.getApi()))) + ":"
-        + lowerFirst(std::string(onHost::getName(spec.getDeviceKind()))) + ":"
-        + lowerFirst(std::string(onHost::getName(getExecutor(backend))));
-}
-
-struct BackendEntry {
-    std::string name;
-    ComputeFn compute;
-    bool (*available)() noexcept;
 };
-
-template<std::size_t BackendIndex>
-BackendEntry makeEntry() {
-    return {backendName<BackendIndex>(), &compute<BackendIndex>, &availableFor<BackendIndex>};
-}
-
-template<std::size_t... BackendIndex>
-std::vector<BackendEntry> makeRegistry(std::index_sequence<BackendIndex...>) {
-    return {makeEntry<BackendIndex>()...};
-}
-
-std::vector<BackendEntry> const& registry() {
-    static auto const entries = makeRegistry(
-        std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(backends)>>>{});
-    return entries;
-}
-
 } // namespace
 
-extern "C" int lev_alpaka_backend_count() noexcept {
-    return static_cast<int>(registry().size());
-}
-
-extern "C" char const* lev_alpaka_backend_name(int index) noexcept {
-    if (index < 0 || static_cast<std::size_t>(index) >= registry().size()) return nullptr;
-    return registry()[static_cast<std::size_t>(index)].name.c_str();
-}
-
-extern "C" int lev_alpaka_backend_available(int index) noexcept {
-    if (index < 0 || static_cast<std::size_t>(index) >= registry().size()) return 0;
-    return registry()[static_cast<std::size_t>(index)].available() ? 1 : 0;
-}
-
-extern "C" distances_result_t* lev_alpaka_compute(int index, char** words, int count) noexcept {
-    if (index < 0 || static_cast<std::size_t>(index) >= registry().size()) return nullptr;
-    if (count < 0 || (count && !words)) return nullptr;
-    Index const pairs = Index(count)*Index(count-1)/2;
-    if (pairs > INT_MAX || pairs > SIZE_MAX/sizeof(long)) return nullptr;
-    auto* r = static_cast<distances_result_t*>(std::malloc(sizeof(distances_result_t)));
-    if (!r) return nullptr;
-    *r = {static_cast<long*>(std::malloc(pairs*sizeof(long))),int(pairs)};
-    if (!pairs) return r;
-    if (r->distances) {
-        try {
-            registry()[static_cast<std::size_t>(index)].compute(words,Index(count),r->distances);
-            return r;
-        } catch (...) { std::free(r->distances); }
-    }
-    std::free(r);
-    return nullptr;
-}
+LEV_ALPAKA_DEFINE_BACKEND_EXPORTS(Compute)
