@@ -1,0 +1,78 @@
+#include "backend.hpp"
+
+#include <cstdio>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+extern "C" int levenshtein_c_main(int argc, char* argv[]);
+
+namespace {
+void usage(char const* program) {
+    std::cerr << "Usage: " << program
+              << " [--list] [--backend api:deviceKind:executor] <run_ms> <warmup_ms> <input_file>\n"
+              << "The LEV_ALPAKA_BACKEND environment variable is used when --backend is omitted.\n";
+}
+} // namespace
+
+int main(int argc, char* argv[]) {
+    lev::initialize(argv[0]);
+    bool list = false;
+    bool hasBackend = false;
+    std::string requested;
+    int firstPositional = argc;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg{argv[i]};
+        if (arg == "--list") {
+            list = true;
+        } else if (arg == "--backend") {
+            if (i + 1 >= argc) {
+                std::cerr << "--backend requires a value\n";
+                return 2;
+            }
+            requested = argv[++i];
+            hasBackend = true;
+        } else if (arg.starts_with("--backend=")) {
+            requested = std::string(arg.substr(10));
+            hasBackend = true;
+        } else if (arg == "-h" || arg == "--help") {
+            usage(argv[0]);
+            return 0;
+        } else if (!arg.empty() && arg.front() == '-') {
+            std::cerr << "Unknown option: " << arg << "\n";
+            usage(argv[0]);
+            return 2;
+        } else {
+            firstPositional = i;
+            break;
+        }
+    }
+
+    if (list) {
+        for (auto const& name : lev::backendNames()) std::cout << name << '\n';
+        return 0;
+    }
+
+    if (hasBackend && !lev::selectBackend(requested)) {
+        std::cerr << "Unknown Alpaka backend '" << requested << "'. Use --list.\n";
+        return 2;
+    }
+
+    auto const selected = lev::selectedBackend();
+    if (selected.empty()) {
+        std::cerr << "Unknown Alpaka backend in LEV_ALPAKA_BACKEND. Use --list.\n";
+        return 2;
+    }
+    if (!lev::backendAvailable(selected)) {
+        std::cerr << "Alpaka backend '" << selected << "' has no available device.\n";
+        return 2;
+    }
+
+    std::vector<char*> args;
+    args.reserve(static_cast<std::size_t>(argc - firstPositional + 1));
+    args.push_back(argv[0]);
+    for (int i = firstPositional; i < argc; ++i) args.push_back(argv[i]);
+    return levenshtein_c_main(static_cast<int>(args.size()), args.data());
+}

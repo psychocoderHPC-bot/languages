@@ -1,4 +1,6 @@
 // Wagner-Fischer for the bddicken/languages C driver, alpaka 3.0.
+#include "backend.hpp"
+
 #include <alpaka/alpaka.hpp>
 #include <alpaka/onAcc/SimdAlgo.hpp>
 #include <alpaka/SimdWhereExpr.hpp>
@@ -9,23 +11,22 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
 #include <type_traits>
 #include <vector>
 
-struct distances_result_t { long* distances; int count; };
-
 namespace {
 using namespace alpaka;
 using Index = std::size_t;
-constexpr auto backends = onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors);
-static_assert(
-    std::tuple_size_v<std::remove_cvref_t<decltype(backends)>> == 1,
-    "Exactly one Alpaka backend must be enabled");
-constexpr auto backend = std::get<0>(backends);
-constexpr auto executor = getExecutor(backend);
+constexpr auto usedApi = api::ALPAKA_USE_API{};
+constexpr auto deviceSpecs = alpaka::meta::filter(
+    [](auto const& spec) constexpr
+    { return std::is_same_v<ALPAKA_TYPEOF(getApi(spec)), ALPAKA_TYPEOF(usedApi)>; },
+    onHost::enabledDeviceSpecs);
+constexpr auto backends = onHost::allBackends(deviceSpecs, exec::enabledExecutors);
 struct Pair { std::string_view x, y; Index dest; };
 constexpr unsigned maxColumns = 1024;
 
@@ -37,8 +38,10 @@ auto& bufferFor(Index n, Allocate allocate) {
     return buffer;
 }
 
-template<class Cell>
+template<std::size_t BackendIndex, class Cell>
 struct Engine {
+    static constexpr auto backend = std::get<BackendIndex>(backends);
+    static constexpr auto executor = getExecutor(backend);
     static constexpr unsigned lanes = std::bit_floor(unsigned(getArchSimdWidth<Cell>(backend)));
 
     // A view of one string per lane, with consecutive lanes at each character.
@@ -197,7 +200,7 @@ struct Engine {
             job.m = ((job.m + tile - 1) / tile) * tile;
             size += std::max(Index{1}, Index(job.m) + job.n)*lanes;
         }
-        static thread_local auto device = onHost::makeDeviceSelector(backend).makeDevice(0);
+        static thread_local auto device = onHost::makeDeviceSelector(onHost::DeviceSpec{backend}).makeDevice(0);
         static thread_local auto queue = device.makeQueue(queueKind::blocking);
         auto& chars = bufferFor(size, [](Index len) { return onHost::allocMapped<Cell>(device,len); });
 
@@ -247,6 +250,7 @@ struct Engine {
     }
 };
 
+template<std::size_t BackendIndex>
 void compute(char** input, Index n, long* result) {
     std::vector<std::string_view> words(input,input+n);
     std::vector<Pair> compact, wide;
@@ -260,12 +264,95 @@ void compute(char** input, Index n, long* result) {
             auto& batch = x.size() <= maxColumns && y.size() < UINT16_MAX ? compact : wide;
             batch.push_back({x,y,pos});
         }
-    Engine<std::uint16_t>::run(compact,result);
-    Engine<std::uint32_t>::run(wide,result);
+    Engine<BackendIndex, std::uint16_t>::run(compact,result);
+    Engine<BackendIndex, std::uint32_t>::run(wide,result);
 }
+
+using ComputeFn = void (*)(char**, Index, long*);
+
+template<std::size_t BackendIndex>
+void computeFor(char** input, Index n, long* result) {
+    compute<BackendIndex>(input, n, result);
+}
+
+template<std::size_t BackendIndex>
+bool availableFor() noexcept {
+    try {
+        auto selector = onHost::makeDeviceSelector(onHost::DeviceSpec{std::get<BackendIndex>(backends)});
+        if (!selector.isAvailable()) return false;
+        auto device = selector.makeDevice(0);
+        auto probe = onHost::alloc<std::uint8_t>(device, Index{1});
+        alpaka::unused(probe);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string lowerFirst(std::string value) {
+    if (!value.empty() && value.front() >= 'A' && value.front() <= 'Z')
+        value.front() = char(value.front() - 'A' + 'a');
+    return value;
+}
+
+std::string foldAscii(std::string_view value) {
+    std::string folded(value);
+    for (char& c : folded)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return folded;
+}
+
+template<std::size_t BackendIndex>
+std::string backendName() {
+    auto const& backend = std::get<BackendIndex>(backends);
+    auto const spec = onHost::DeviceSpec{backend};
+    return lowerFirst(std::string(onHost::getName(spec.getApi()))) + ":"
+        + lowerFirst(std::string(onHost::getName(spec.getDeviceKind()))) + ":"
+        + lowerFirst(std::string(onHost::getName(getExecutor(backend))));
+}
+
+struct BackendEntry {
+    std::string name;
+    std::string key;
+    ComputeFn compute;
+    bool (*available)() noexcept;
+};
+
+template<std::size_t BackendIndex>
+BackendEntry makeEntry() {
+    auto name = backendName<BackendIndex>();
+    return {name, foldAscii(name), &computeFor<BackendIndex>, &availableFor<BackendIndex>};
+}
+
+template<std::size_t... BackendIndex>
+std::vector<BackendEntry> makeRegistry(std::index_sequence<BackendIndex...>) {
+    return {makeEntry<BackendIndex>()...};
+}
+
+std::vector<BackendEntry> const& registry() {
+    static auto const entries = makeRegistry(
+        std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(backends)>>>{});
+    return entries;
+}
+
 } // namespace
 
-extern "C" distances_result_t* distances(char** words, int count) noexcept {
+extern "C" int lev_alpaka_backend_count() noexcept {
+    return static_cast<int>(registry().size());
+}
+
+extern "C" char const* lev_alpaka_backend_name(int index) noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= registry().size()) return nullptr;
+    return registry()[static_cast<std::size_t>(index)].name.c_str();
+}
+
+extern "C" int lev_alpaka_backend_available(int index) noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= registry().size()) return 0;
+    return registry()[static_cast<std::size_t>(index)].available() ? 1 : 0;
+}
+
+extern "C" distances_result_t* lev_alpaka_compute(int index, char** words, int count) noexcept {
+    if (index < 0 || static_cast<std::size_t>(index) >= registry().size()) return nullptr;
     if (count < 0 || (count && !words)) return nullptr;
     Index const pairs = Index(count)*Index(count-1)/2;
     if (pairs > INT_MAX || pairs > SIZE_MAX/sizeof(long)) return nullptr;
@@ -275,7 +362,7 @@ extern "C" distances_result_t* distances(char** words, int count) noexcept {
     if (!pairs) return r;
     if (r->distances) {
         try {
-            compute(words,count,r->distances);
+            registry()[static_cast<std::size_t>(index)].compute(words,Index(count),r->distances);
             return r;
         } catch (...) { std::free(r->distances); }
     }

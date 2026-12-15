@@ -1,3 +1,5 @@
+#include "backend.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -8,7 +10,6 @@
 #include <string>
 #include <vector>
 
-struct distances_result_t { long* distances; int count; };
 extern "C" distances_result_t* distances(char**, int) noexcept;
 using List = std::vector<std::string>;
 
@@ -47,7 +48,7 @@ void verify(List words) {
     std::free(r);
 }
 
-int main(int argc, char** argv) {
+int runValidation(int argc, char** argv) {
     verify({});
     verify({"a"});
     verify({"", "", ""});
@@ -95,4 +96,28 @@ int main(int argc, char** argv) {
         for (auto& s : words) s = generate(s.size(),26);
         verify(words);
     }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    lev::initialize(argv[0]);
+    bool tested = false;
+    for (auto const& name : lev::backendNames()) {
+        if (!lev::backendAvailable(name)) {
+            std::cout << "Skipping unavailable backend " << name << '\n';
+            continue;
+        }
+        if (!lev::selectBackend(name)) {
+            std::cerr << "Cannot select backend " << name << '\n';
+            return 1;
+        }
+        std::cout << "Testing backend " << name << '\n';
+        if (runValidation(argc, argv) != 0) return 1;
+        tested = true;
+    }
+    if (!tested) {
+        std::cerr << "No Alpaka backend available\n";
+        return 1;
+    }
+    return 0;
 }
