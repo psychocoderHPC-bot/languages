@@ -1,19 +1,7 @@
 #include "backend.hpp"
 
-#if defined(_WIN32)
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#else
-#    include <dlfcn.h>
-#endif
-#if defined(__APPLE__)
-#    include <mach-o/dyld.h>
-#endif
-#if !defined(_WIN32) && !defined(__APPLE__)
-#    include <unistd.h>
-#endif
+#include <dlfcn.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstdlib>
@@ -88,47 +76,21 @@ std::string foldAscii(std::string_view value) {
     return result;
 }
 
-std::string librarySuffix() {
-#if defined(_WIN32)
-    return ".dll";
-#elif defined(__APPLE__)
-    return ".dylib";
-#else
-    return ".so";
-#endif
-}
-
 void* openLibrary(std::string const& name) {
-#if defined(_WIN32)
-    return reinterpret_cast<void*>(LoadLibraryA(name.c_str()));
-#else
     return dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
-#endif
 }
 
 std::string openError() {
-#if defined(_WIN32)
-    return "Windows error " + std::to_string(GetLastError());
-#else
     char const* error = dlerror();
     return error ? std::string(error) : std::string("unknown error");
-#endif
 }
 
 void closeLibrary(void* handle) {
-#if defined(_WIN32)
-    FreeLibrary(reinterpret_cast<HMODULE>(handle));
-#else
     dlclose(handle);
-#endif
 }
 
 void* lookupSymbol(void* handle, char const* name) {
-#if defined(_WIN32)
-    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(handle), name));
-#else
     return dlsym(handle, name);
-#endif
 }
 
 void addLoadError(std::string message) {
@@ -139,25 +101,12 @@ void addLoadError(std::string message) {
 
 std::string executableDirectory() {
     std::string path;
-#if defined(_WIN32)
-    char buffer[32768];
-    DWORD const length = GetModuleFileNameA(nullptr, buffer, sizeof(buffer));
-    if (length > 0 && length < sizeof(buffer)) path.assign(buffer, length);
-#elif defined(__APPLE__)
-    uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    if (size > 0) {
-        std::string buffer(size, '\0');
-        if (_NSGetExecutablePath(buffer.data(), &size) == 0) path = buffer.c_str();
-    }
-#else
     char buffer[4096];
     ssize_t const length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
     if (length > 0) {
         buffer[length] = '\0';
         path = buffer;
     }
-#endif
     if (path.empty()) path = programPath();
     std::filesystem::path directory = std::filesystem::path(path).parent_path();
     if (directory.empty()) directory = std::filesystem::current_path();
@@ -182,9 +131,8 @@ std::vector<std::string> builtApis() {
 
 void loadLibraries() {
     auto const directory = executableDirectory();
-    auto const suffix = librarySuffix();
     for (auto const& api : builtApis()) {
-        auto const path = (std::filesystem::path(directory) / ("liblevenshtein_alpaka_" + api + suffix)).string();
+        auto const path = (std::filesystem::path(directory) / ("liblevenshtein_alpaka_" + api + ".so")).string();
         void* handle = openLibrary(path);
         if (!handle) {
             addLoadError("Failed to load Alpaka backend library '" + path + "': " + openError());

@@ -48,10 +48,7 @@ foreach(api IN LISTS ALPAKA_API_LIST)
         target_link_libraries(${lib_target} PRIVATE alpaka::${api_lower})
         target_compile_options(${lib_target} PRIVATE $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-march=native>)
         alpaka_finalize(${lib_target})
-        set_target_properties(${lib_target} PROPERTIES
-            LINKER_LANGUAGE CXX
-            PREFIX "lib"
-            WINDOWS_EXPORT_ALL_SYMBOLS ON)
+        set_target_properties(${lib_target} PROPERTIES LINKER_LANGUAGE CXX)
         list(APPEND LEV_ALPAKA_LIB_TARGETS "${lib_target}")
         list(APPEND LEV_ALPAKA_BUILT_APIS "${api_lower}")
     endif()
@@ -93,11 +90,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/run_main.cpp"
         $<TARGET_OBJECTS:levenshtein_c_driver>
         $<TARGET_OBJECTS:levenshtein_benchmark_c>)
     target_compile_features(run PRIVATE cxx_std_20)
-    if(MSVC)
-        target_link_libraries(run PRIVATE levenshtein_dispatch)
-    else()
-        target_link_libraries(run PRIVATE levenshtein_dispatch m)
-    endif()
+    target_link_libraries(run PRIVATE levenshtein_dispatch m)
     if(LEV_ALPAKA_LIB_TARGETS)
         add_dependencies(run ${LEV_ALPAKA_LIB_TARGETS})
     endif()
