@@ -19,7 +19,11 @@ struct distances_result_t { long* distances; int count; };
 namespace {
 using namespace alpaka;
 using Index = std::size_t;
-constexpr auto backend = std::get<0>(onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors));
+constexpr auto backends = onHost::allBackends(onHost::enabledDeviceSpecs, exec::enabledExecutors);
+static_assert(
+    std::tuple_size_v<std::remove_cvref_t<decltype(backends)>> == 1,
+    "Exactly one Alpaka backend must be enabled");
+constexpr auto backend = std::get<0>(backends);
 constexpr auto executor = getExecutor(backend);
 struct Pair { std::string_view x, y; Index dest; };
 constexpr unsigned maxColumns = 1024;
