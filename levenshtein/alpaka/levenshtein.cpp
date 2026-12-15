@@ -10,6 +10,8 @@
 #include <limits>
 #include <string_view>
 #include <tuple>
+#include <utility>
+#include <type_traits>
 #include <vector>
 
 struct distances_result_t { long* distances; int count; };
@@ -48,61 +50,74 @@ struct Engine {
         }
     };
 
-    // Rows belong to this call. The capacity is a power-of-two bucket of the
-    // longest column string. No DP buffers are passed in or cached between calls.
-    template<unsigned Capacity, class V>
-    ALPAKA_FN_ACC static V distance(Strings columns, Strings rows) {
-        V a[Capacity + 1], b[Capacity + 1];
-        V* storage = nullptr;
-        V* prev = a;
-        V* curr = b;
-        if constexpr (Capacity == 0) {
-            storage = new V[2 * (Index(columns.extent) + 1)];
-            if (!storage) return V::fill(std::numeric_limits<Cell>::max());
-            prev = storage;
-            curr = storage + columns.extent + 1;
-        }
+    // One shared recurrence. This constant controls both padding and column expansion.
+    static constexpr unsigned tile = getApi(backend) == api::host ? 1u : 2u;
+
+    template<unsigned N, class F>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC static void unroll(F f) {
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (f(std::integral_constant<unsigned,I>{}), ...);
+        }(std::make_index_sequence<N>{});
+    }
+
+    template<class V>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC static V step(V left, V above, V diagonal, V x, V y) {
+        V const cost = (x ^ y).min(V::fill(1));
+        return (left.min(above) + V::fill(1)).min(diagonal + cost);
+    }
+
+    template<class V>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC static unsigned nextEnd(Strings rows, unsigned i) {
+        unsigned end = rows.extent;
+        for (unsigned l = 0; l < V::width(); ++l)
+            if (rows.lengths[l] > i && rows.lengths[l] < end)
+                end = rows.lengths[l];
+        return end;
+    }
+
+    template<unsigned K, class V>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC static void advance(
+        Strings columns, V const* prev, V* curr, unsigned base, V& diagonal,
+        V& l0, V& l1, V& l2, V& l3, V y0, V y1, V y2, V y3) {
+        unsigned const j = base + K;
+        V const x = columns.template at<V>(j);
+        V const above = prev[j+1];
+        V const d0 = step(l0,above,diagonal,x,y0);
+        V const d1 = step(l1,d0,l0,x,y1);
+        V const d2 = step(l2,d1,l1,x,y2);
+        l3 = step(l3,d2,l2,x,y3);
+        curr[j+1] = l3;
+        diagonal = above;
+        l0 = d0;
+        l1 = d1;
+        l2 = d2;
+        if constexpr (K+1 < tile)
+            advance<K+1>(columns,prev,curr,base,diagonal,l0,l1,l2,l3,y0,y1,y2,y3);
+    }
+
+    // Two full rows in per-call storage. Only the tile's live values
+    // are register candidates. The tile count depends on the input.
+    template<class V>
+    ALPAKA_FN_INLINE ALPAKA_FN_ACC static V tiledDistance(Strings columns, Strings rows) {
+        Index const pitch = Index(columns.extent)+1;
+        V* storage = new V[2*pitch];
+        if (!storage) return V::fill(std::numeric_limits<Cell>::max());
+        V* prev = storage;
+        V* curr = storage + pitch;
         V result = V::fill(0);
-        V const one = V::fill(1);
-        for (unsigned j = 0; j <= columns.extent; ++j)
-            prev[j] = V::fill(j);
-
-        auto step = [&](V left, V above, V diagonal, V x, V y) {
-            V cost;
-            for (unsigned l = 0; l < V::width(); ++l)
-                cost[l] = Cell(x[l] != y[l]);
-            return (left.min(above) + one).min(diagonal + cost);
-        };
-
-        // Stop at each distinct endpoint. No per-lane tests in the cell loop.
+        for (unsigned j = 0; j <= columns.extent; ++j) prev[j] = V::fill(j);
         unsigned i = 0;
         while (i < rows.extent) {
-            unsigned end = rows.extent;
-            for (unsigned l = 0; l < V::width(); ++l)
-                if (rows.lengths[l] > i && rows.lengths[l] < end)
-                    end = rows.lengths[l];
-
-            // Fuse four consecutive Wagner-Fischer rows. Only the last needs
-            // to be written out. Every intermediate cell feeds the row below.
-            for (; i + 4 <= end; i += 4) {
+            unsigned const end = nextEnd<V>(rows,i);
+            for (; i+4 <= end; i+=4) {
                 V const y0 = rows.template at<V>(i), y1 = rows.template at<V>(i+1);
                 V const y2 = rows.template at<V>(i+2), y3 = rows.template at<V>(i+3);
-                V left0 = V::fill(i+1), left1 = V::fill(i+2);
-                V left2 = V::fill(i+3), left3 = V::fill(i+4);
+                V l0 = V::fill(i+1), l1 = V::fill(i+2);
+                V l2 = V::fill(i+3), l3 = V::fill(i+4);
                 V diagonal = prev[0];
-                curr[0] = left3;
-                for (unsigned j = 1; j <= columns.extent; ++j) {
-                    V const x = columns.template at<V>(j - 1);
-                    V const above = prev[j];
-                    V const d0 = step(left0, above, diagonal, x, y0);
-                    V const d1 = step(left1, d0, left0, x, y1);
-                    V const d2 = step(left2, d1, left1, x, y2);
-                    left3 = step(left3, d2, left2, x, y3);
-                    curr[j] = left3;
-                    diagonal = above;
-                    left0 = d0;
-                    left1 = d1;
-                    left2 = d2;
+                curr[0] = l3;
+                for (unsigned base = 0; base < columns.extent; base += tile) {
+                    advance<0>(columns,prev,curr,base,diagonal,l0,l1,l2,l3,y0,y1,y2,y3);
                 }
                 auto* tmp = prev;
                 prev = curr;
@@ -111,17 +126,21 @@ struct Engine {
             for (; i < end; ++i) {
                 V const y = rows.template at<V>(i);
                 curr[0] = V::fill(i+1);
-                for (unsigned j = 1; j <= columns.extent; ++j)
-                    curr[j] = step(curr[j-1],prev[j],prev[j-1],columns.template at<V>(j-1),y);
+                for (unsigned base = 0; base < columns.extent; base += tile) {
+                    unroll<tile>([&](auto k) {
+                        unsigned const j = base + decltype(k)::value;
+                        curr[j+1] = step(curr[j],prev[j+1],prev[j],columns.template at<V>(j),y);
+                    });
+                }
                 auto* tmp = prev;
                 prev = curr;
                 curr = tmp;
             }
             for (unsigned l = 0; l < V::width(); ++l)
-                if (i == rows.lengths[l])
+                if (rows.lengths[l] == end)
                     result[l] = prev[columns.lengths[l]][l];
         }
-        if constexpr (Capacity == 0) delete[] storage;
+        delete[] storage;
         return result;
     }
 
@@ -143,12 +162,7 @@ struct Engine {
                 using V = Simd<Cell, decltype(out)::width()>;
                 Strings x{chars + job.offset + l, job.cols + l, job.m};
                 Strings y{x.chars + Index(job.m) * lanes, job.rows + l, job.n};
-                if constexpr (sizeof(Cell) > 2) out = distance<0,V>(x,y);
-                else if (job.m <= 32) out = distance<32,V>(x,y);
-                else if (job.m <= 128) out = distance<128,V>(x,y);
-                else if (job.m <= 256) out = distance<256,V>(x,y);
-                else if (job.m <= 512) out = distance<512,V>(x,y);
-                else out = distance<maxColumns,V>(x,y);
+                out = tiledDistance<V>(x,y);
             }, output);
         }
     };
@@ -173,7 +187,9 @@ struct Engine {
                 job.m = std::max(job.m,unsigned(job.cols[l]));
                 job.n = std::max(job.n,unsigned(job.rows[l]));
             }
-            size += Index(std::max(1u,job.m + job.n))*lanes;
+            // Pad the column axis only. Every tile is safe to load in full.
+            job.m = ((job.m + tile - 1) / tile) * tile;
+            size += std::max(Index{1}, Index(job.m) + job.n)*lanes;
         }
         static thread_local auto device = onHost::makeDeviceSelector(backend).makeDevice(0);
         static thread_local auto queue = device.makeQueue(queueKind::blocking);
